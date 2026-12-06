@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+# kmanager - simple kernel manager for EndeavourOS/Arch with systemd-boot
+# Install:  sudo install -m755 kmanager /usr/local/bin/kmanager
+# Run:      kmanager
+
+KERNELS=(linux linux-lts linux-zen linux-hardened linux-rt)
+CACHE=/var/cache/pacman/pkg
+
+R=$'\e[31m'; G=$'\e[32m'; Y=$'\e[33m'; B=$'\e[1m'; N=$'\e[0m'
+ok()   { echo "${G}[ok]${N} $*"; }
+warn() { echo "${Y}[!!]${N} $*"; }
+err()  { echo "${R}[xx]${N} $*"; }
+pause(){ read -rp "Press Enter..." _; }
+
+installed_kernels() {
+  for k in "${KERNELS[@]}"; do pacman -Qq "$k" &>/dev/null && echo "$k"; done
+}
+
+efi_mounted() { findmnt -n /efi &>/dev/null; }
+
+# Never run package operations with /efi unmounted: kernel files would
+# be written into the empty folder on the root drive instead.
+guard_efi() {
+  if efi_mounted; then return 0; fi
+  warn "/efi is NOT mounted. Trying to mount it..."
+  if sudo mount /efi 2>/dev/null; then ok "/efi mounted."; return 0; fi
+  err "Cannot mount /efi (running kernel may lack vfat modules)."
+  err "Aborting so kernel files are not written to the wrong place."
+  return 1
+}
+
+status() {
+  local run; run=$(uname -r)
+  echo "${B}== Status ==${N}"
+  echo "Running kernel : $run"
+  if [[ -d /usr/lib/modules/$run ]]; then ok "Modules for running kernel present."
+  else err "Modules for $run are MISSING (drivers/vfat can't load). Use option 8."; fi
+  if efi_mounted; then ok "/efi is mounted."; else err "/efi is NOT mounted."; fi
+  echo
+  echo "${B}Installed kernel packages:${N}"
+  local k any=0
+  for k in $(installed_kernels); do pacman -Q "$k"; any=1; done
+  (( any )) || warn "none of the known kernel packages found"
+  echo
+  echo "${B}Module folders in /usr/lib/modules:${N}"
+  ls /usr/lib/modules
+  echo
+  echo "${B}Boot entries:${N}"
+  bootctl list 2>/dev/null | grep -E 'title:|id:|version:' || warn "bootctl list failed"
+}
+
+update_all() {
+  guard_efi || return
+  sudo pacman -Syu || { err "pacman failed."; return; }
+  sudo reinstall-kernels
+  ok "Update finished. Check entries with option 1 before rebooting."
+}
+
+install_kernel() {
+  guard_efi || return
+  echo "Available: ${KERNELS[*]}"
+  read -rp "Kernel to install: " k
+  [[ " ${KERNELS[*]} " == *" $k "* ]] || { err "Unknown kernel."; return; }
+  sudo pacman -S --needed "$k" "$k-headers" && sudo reinstall-kernels
+}
+
+remove_kernel() {
+  guard_efi || return
+  mapfile -t inst < <(installed_kernels)
+  if (( ${#inst[@]} < 2 )); then
+    err "Only one kernel installed. Install another first (option 3)."; return
+  fi
+  echo "Installed: ${inst[*]}"
+  read -rp "Kernel to remove: " k
+  [[ " ${inst[*]} " == *" $k "* ]] || { err "Not installed."; return; }
+  warn "Make sure ANOTHER kernel boots fine before removing this one."
+  read -rp "Type YES to remove $k and $k-headers: " c
+  [[ $c == YES ]] || { echo "Cancelled."; return; }
+  sudo pacman -Rns "$k" "$k-headers" && sudo reinstall-kernels
+}
+
+rebuild() {
+  guard_efi || return
+  sudo reinstall-kernels && ok "Initramfs and boot entries rebuilt."
+}
+
+set_default() {
+  bootctl list 2>/dev/null | grep -E 'title:|id:'
+  echo
+  read -rp "Entry id to make default (e.g. xxxx-7.3.6-arch1-1.conf): " id
+  [[ -n $id ]] && sudo bootctl set-default "$id" && ok "Default set."
+}
+
+set_timeout() {
+  read -rp "Boot menu timeout in seconds: " t
+  [[ $t =~ ^[0-9]+$ ]] && sudo bootctl set-timeout "$t" && ok "Timeout set."
+}
+
+# Emergency: running kernel's /usr/lib/modules folder is gone.
+# Extracts ONLY modules from a cached package (no hooks, works offline).
+restore_modules() {
+  local run; run=$(uname -r)
+  echo "Running kernel: $run"
+  mapfile -t pk < <(ls -1 "$CACHE" 2>/dev/null | grep -E '^linux(-lts|-zen|-hardened|-rt)?-[0-9].*\.pkg\.tar\.(zst|xz)$')
+  (( ${#pk[@]} )) || { err "No cached kernel packages in $CACHE."; return; }
+  local i=1; for f in "${pk[@]}"; do echo "  $i) $f"; ((i++)); done
+  read -rp "Pick the package matching $run: " n
+  [[ $n =~ ^[0-9]+$ && n -ge 1 && n -le ${#pk[@]} ]] || { err "Invalid."; return; }
+  local f="$CACHE/${pk[n-1]}"
+  sudo bsdtar -xf "$f" -C / usr/lib/modules || { err "Extract failed."; return; }
+  sudo depmod -a "$run"
+  sudo modprobe vfat && ok "vfat loaded."
+  sudo mount /efi && ok "/efi mounted." || warn "Mount still failing; wrong package version?"
+}
+
+menu() {
+  while true; do
+    clear
+    echo "${B}===== Kernel Manager by ArcticFlux =====${N}"
+    echo " 1) Status & health check"
+    echo " 2) Update system + rebuild boot entries (safe)"
+    echo " 3) Install a kernel"
+    echo " 4) Remove a kernel"
+    echo " 5) Rebuild initramfs / boot entries"
+    echo " 6) Set default boot entry"
+    echo " 7) Set boot menu timeout"
+    echo " 8) EMERGENCY: restore modules from pacman cache"
+    echo " q) Quit"
+    read -rp "> " c
+    clear
+    case $c in
+      1) status;; 2) update_all;; 3) install_kernel;; 4) remove_kernel;;
+      5) rebuild;; 6) set_default;; 7) set_timeout;; 8) restore_modules;;
+      q|Q) exit 0;; *) warn "Invalid option";;
+    esac
+    echo; pause
+  done
+}
+
+menu
